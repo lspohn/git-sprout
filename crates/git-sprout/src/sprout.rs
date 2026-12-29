@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -324,7 +324,13 @@ fn populate(git: &Git, destination: &Path, before: &[source::Worktree], stats: &
             .cloned(),
     );
     verified.paths.sort_by(|a, b| a.path.cmp(&b.path));
-    drop_converted_paths(git, &source, &mut verified.paths);
+    drop_converted_paths(
+        git,
+        destination,
+        &destination_index,
+        &target,
+        &mut verified.paths,
+    );
     drop_resized_paths(git, &source, &mut verified.paths);
 
     let plan = plan::assemble(
@@ -489,15 +495,23 @@ fn worktree_attributes(git: &Git, worktree: &Path) -> Option<Vec<u8>> {
 
 /// Removes the paths a checkout would rewrite on its way to the working tree.
 ///
-/// Every remaining path is one where the blob's bytes and the working tree's bytes are the
-/// same thing, which is what makes the index stat cache a sufficient answer. The
-/// attributes are read from the source, which is sound because the plan has already
-/// established that both sides carry the same attribute blobs.
-fn drop_converted_paths(git: &Git, source: &Path, paths: &mut Vec<Planned>) {
+/// A source edit or a concurrent `git add` can change the attributes after the
+/// earlier comparison. Ask git about a private index containing just the target's
+/// attribute blobs. `--cached` reads them the way checkout does, even on versions
+/// of git without `check-attr --source`. Leave the files themselves to git too,
+/// so that a late edit cannot be cloned into the destination.
+fn drop_converted_paths(
+    git: &Git,
+    destination: &Path,
+    destination_index: &Path,
+    target: &tree::Listing,
+    paths: &mut Vec<Planned>,
+) {
+    paths.retain(|planned| !tree::is_attributes_file(&planned.path));
     if paths.is_empty() {
         return;
     }
-    let Ok(endings) = line_endings(git, source) else {
+    let Ok(endings) = line_endings(git, destination) else {
         paths.clear();
         return;
     };
@@ -506,9 +520,37 @@ fn drop_converted_paths(git: &Git, source: &Path, paths: &mut Vec<Planned>) {
         request.extend_from_slice(&planned.path);
         request.push(0);
     }
-    let mut arguments: Vec<&str> = vec!["check-attr", "-z", "--stdin"];
+    let mut arguments: Vec<&str> = vec!["check-attr", "--cached", "-z", "--stdin"];
     arguments.extend(attributes::CONVERTING_ATTRIBUTES);
-    let Ok(output) = git.capture_with_input(Some(source), arguments, &request) else {
+
+    let records: Vec<_> = target
+        .blobs
+        .iter()
+        .filter(|(path, _)| tree::is_attributes_file(path))
+        .map(|(path, blob)| Record {
+            path: path.clone(),
+            mode: blob.mode,
+            oid: blob.oid,
+            stat: Stat::default(),
+        })
+        .collect();
+    // Place this index beside the new worktree's own index, which must stay
+    // untouched. Git treats a missing index as empty, so a tree without
+    // attributes files needs no temporary file.
+    let index =
+        destination_index.with_extension(format!("sprout-attributes-{}", std::process::id()));
+    if let Some(first) = records.first() {
+        if scratch_index::write(&index, first.oid.kind(), &records).is_err() {
+            paths.clear();
+            return;
+        }
+    }
+    let output =
+        git.capture_with_input_and_index(Some(destination), arguments, &request, Some(&index));
+    if !records.is_empty() {
+        let _ = std::fs::remove_file(index);
+    }
+    let Ok(output) = output else {
         paths.clear();
         return;
     };
@@ -542,8 +584,8 @@ fn line_endings(git: &Git, source: &Path) -> io::Result<LineEndings> {
 /// unchanged blob's file alone when it switches commits, so those bytes survive the
 /// switch, and the index entry refreshed under the old rule still matches them.
 ///
-/// Comparing sizes catches every conversion that changes length; one that kept the length
-/// would get through, and finding it would mean hashing every file. A symlink's size on
+/// Comparing sizes avoids cloning a file already known to be wrong. The final blob
+/// check catches later edits and changes of equal length. A symlink's size on
 /// disk is the length of its target, which is its blob, and the same holds for the
 /// placeholder file a checkout writes when `core.symlinks` is off.
 fn drop_resized_paths(git: &Git, source: &Path, paths: &mut Vec<Planned>) {
@@ -679,6 +721,12 @@ fn materialise(
         .iter()
         .filter_map(|planned| {
             let target = destination.join(as_path(&planned.path));
+            // The source may have changed since we looked at its index. Only pair
+            // the clone's stat with the planned oid if the clone really contains
+            // those bytes. The final reset checks out every omitted path.
+            if cloned_blob_id(&target, planned)? != planned.oid {
+                return None;
+            }
             conform_to_checkout(&target, planned, umask).map(|stat| Record {
                 path: planned.path.clone(),
                 mode: planned.mode,
@@ -691,6 +739,27 @@ fn materialise(
     (records, demotion)
 }
 
+/// Only paths without checkout conversions reach this point. Hash the snapshot,
+/// including a symlink's target text, without applying any clean filters.
+fn cloned_blob_id(path: &Path, planned: &Planned) -> Option<ObjectId> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let mut digest = gix_hash::io::Write::new(io::sink(), planned.oid.kind());
+    write!(digest, "blob {}\0", planned.size).ok()?;
+    if planned.mode == SYMLINK_MODE && metadata.is_symlink() {
+        let target = std::fs::read_link(path).ok()?;
+        digest
+            .write_all(target.as_os_str().as_encoded_bytes())
+            .ok()?;
+    } else if metadata.is_file() && metadata.len() == planned.size {
+        // This includes regular files representing links with core.symlinks=false.
+        let mut file = std::fs::File::open(path).ok()?;
+        io::copy(&mut file, &mut digest).ok()?;
+    } else {
+        return None;
+    }
+    digest.hash.try_finalize().ok()
+}
+
 /// Materialises one path. A symlink in the source is recreated as a symlink; there are no
 /// blocks to share, and a platform that stores symlinks as plain files takes the file path.
 fn clone_one(
@@ -700,7 +769,7 @@ fn clone_one(
     planned: &Planned,
 ) -> io::Result<()> {
     let is_symlink = std::fs::symlink_metadata(source)?.file_type().is_symlink();
-    if planned.mode == 0o120000 && is_symlink {
+    if planned.mode == SYMLINK_MODE && is_symlink {
         let target = std::fs::read_link(source)?;
         return symlink(&target, destination);
     }
@@ -740,9 +809,7 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
 /// Permissions are set first: changing them moves ctime, and the stat data has to describe
 /// the file as it is finally left.
 fn conform_to_checkout(path: &Path, planned: &Planned, umask: u32) -> Option<Stat> {
-    if planned.mode != SYMLINK_MODE {
-        set_mode(path, checkout_mode(planned.mode, umask));
-    }
+    set_mode(path, checkout_mode(planned.mode, umask));
     let wanted = FileTime::from_unix_time(i64::from(planned.mtime.secs), planned.mtime.nsecs);
     let mut metadata = Metadata::from_path_no_follow(path).ok()?;
     if Stat::from_fs(&metadata).ok()?.mtime != planned.mtime {
@@ -796,7 +863,14 @@ fn directory_mode(umask: u32) -> u32 {
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    // With core.symlinks=false even a mode 120000 entry is a regular file.
+    // Check the clone itself and skip chmod when permissions already match.
+    let Ok(clone) = path.symlink_metadata() else {
+        return;
+    };
+    if !clone.is_symlink() && clone.permissions().mode() & 0o7777 != mode {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
 }
 
 #[cfg(not(unix))]
@@ -836,6 +910,38 @@ mod tests {
         assert_eq!(checkout_mode(0o100755, 0o077), 0o700);
         assert_eq!(checkout_mode(0o100644, 0o000), 0o666);
         assert_eq!(directory_mode(0o022), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_symlink_stored_as_a_file_takes_the_checkout_umask() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("sprout-link-mode-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("placeholder");
+        let link = dir.join("link");
+        fs::write(&file, "target").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink("placeholder", &link).unwrap();
+        let planned = Planned {
+            path: b"link".to_vec(),
+            mode: SYMLINK_MODE,
+            oid: ObjectId::from_hex(&[b'0'; 40]).unwrap(),
+            mtime: Default::default(),
+            size: 6,
+        };
+
+        // With core.symlinks=false the clone is a regular file, even for mode 120000.
+        conform_to_checkout(&file, &planned, 0o077).unwrap();
+        let mode = || fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+
+        // A real symlink must never change its target's permissions.
+        conform_to_checkout(&link, &planned, 0o022).unwrap();
+        assert_eq!(mode(), 0o600);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// `feature.manyFiles` and `core.splitIndex` are booleans to git, so every spelling it
