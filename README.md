@@ -11,6 +11,8 @@ git-sprout is a drop-in replacement for `git worktree add`. It builds the new wo
 
 This fork combines upstream git-sprout with checkout fixes and an optional Git shim for Unix. The version printed by the CLI identifies the upstream base. Record the commit when comparing builds.
 
+The fork verifies each cloned file against its expected Git blob before adding it to the index. Git checks out paths that fail verification. With at least 64 planned paths, verification uses up to eight threads per invocation, limited by available parallelism. Small plans and interrupted or failed clone runs use a single thread.
+
 Build from this checkout to include the shim and the Claude worktree hooks. Homebrew's upstream formula and the crates.io release provide the standard CLI.
 
 ```sh
