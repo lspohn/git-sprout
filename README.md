@@ -7,13 +7,18 @@
 
 git-sprout is a drop-in replacement for `git worktree add`. It builds the new worktree from a checkout you already have, and the filesystem clones the files, so the two worktrees share disk blocks until you change something. It is for people who keep several worktrees of a large repository, including coding agents and CI jobs that create one worktree per task. It saves disk, not time. It clones on APFS (macOS), on btrfs and XFS with reflinks (Linux) and on ReFS (Windows), and on any other filesystem it runs plain `git worktree add`.
 
-## Install
+## Agent integration branch
+
+This fork combines upstream git-sprout with checkout fixes and an optional Git shim for Unix. The version printed by the CLI identifies the upstream base. Record the commit when comparing builds.
+
+Build from this checkout to include the shim and the Claude worktree hooks. Homebrew's upstream formula and the crates.io release provide the standard CLI.
 
 ```sh
-brew install alltuner/tap/git-sprout
+cargo build --locked --release --workspace
+./target/release/git-sprout install-shim --agents --claude-worktrees
 ```
 
-Or run `cargo install git-sprout`, or download a binary from the [releases page](https://github.com/alltuner/git-sprout/releases).
+This previews changes to shell startup files, agent instructions and Claude settings. Review the [installation and removal guide](integrations/agents/README.md) before applying changes. A standalone shim works without changing agent settings.
 
 ## Example
 

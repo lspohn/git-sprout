@@ -100,8 +100,7 @@ No PreToolUse input rewriting or permission/approval bypass is installed.
 ## Verification and contracts
 
 ```sh
-cargo build --locked --workspace
-SPROUT_BIN="$PWD/target/debug/git-sprout" python3 integrations/agents/test_installation.py
+just test-agents
 ```
 
 The suite uses temporary HOME directories and repositories only. It covers preview,

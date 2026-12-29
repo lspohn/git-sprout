@@ -17,6 +17,12 @@ run *args: build
 test:
     @cargo nextest run --workspace 2>/dev/null || cargo test --workspace
 
+# Exercise the optional Unix installer in temporary homes and repositories.
+[unix]
+test-agents:
+    cargo build --locked --workspace
+    SPROUT_BIN="$PWD/target/debug/git-sprout" python3 integrations/agents/test_installation.py
+
 # Format + clippy, across the tool and the differential harness.
 check:
     cargo fmt --all -- --check

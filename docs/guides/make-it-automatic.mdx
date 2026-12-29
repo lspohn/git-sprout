@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-Git has no setting that redirects `git worktree add`. Git ignores an alias that shadows a built-in command, and built-in commands never go through `GIT_EXEC_PATH` or `PATH`. A shell function is the way to do it.
+Git has no setting that redirects `git worktree add`. Git ignores an alias that shadows a built-in command, and built-in commands never go through `GIT_EXEC_PATH` or `PATH`. Use a shell function for interactive commands or the optional shim in this fork for tools that launch Git.
 
 Each function below rewrites `git worktree add` to `git sprout add` and passes every other git command through unchanged. The function matches only when `worktree add` are the first two words. `git -C dir worktree add` goes to git untouched.
 
@@ -73,6 +73,13 @@ The maintainers ran the bash, zsh, fish and nushell functions against a real git
 
 ## Tools that run git themselves
 
-A shell function only affects your interactive shell. Editors, worktree managers, CI jobs and coding agents start `git` themselves, so they never see it. A `git` shim on `PATH` for them is planned. The binary does not have one yet, and no `install-shim` command exists in 0.1.5.
+A shell function only affects your interactive shell. Editors, worktree managers, CI jobs and coding agents start `git` themselves, so they never see it. This fork includes a Unix shim for tools that find Git through `PATH`.
 
-Until then, change the command that the tool runs, or call `git sprout add` from your own script. See [Coding agents and CI](/docs/guides/coding-agents-and-ci/).
+```sh
+git sprout install-shim          # preview
+git sprout install-shim --apply  # create the shim and print the activation instructions
+git sprout uninstall-shim        # preview removal
+git sprout uninstall-shim --apply
+```
+
+Use a build of this branch. See the [agent integration guide](https://github.com/lspohn/git-sprout/blob/feat/agent-integration/integrations/agents/README.md) for automatic activation, Claude worktree hooks and backups.

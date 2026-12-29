@@ -64,14 +64,13 @@ agent:
     arguments you would give `git worktree add`.
 faq:
   - q: Will it make my worktrees faster?
-    # bench-line: a: No. It saves disk. On a repository of {same.size}, git takes {same.time.git} and git-sprout takes {same.time.sprout}. We claim a saving in disk, not in time.
-    a: No. It saves disk. On a repository of 250 MiB, git takes 0.24 s and git-sprout takes 0.32 s. We claim a saving in disk, not in time.
+    a: No. It saves disk. This fork reads each cloned file to verify its contents, which takes extra time.
   - q: Which filesystems does it work on?
     a: APFS on macOS, filesystems where `FICLONE` works on Linux (such as btrfs and XFS with reflinks), and ReFS on Windows. The new worktree must be on the same volume as a checkout of the repository. On ext4 and NTFS, it runs plain `git worktree add`.
   - q: What if it cannot share blocks?
     a: It runs `git worktree add` with your arguments and exits with git's status. You get the worktree you asked for at the usual disk cost. Git also writes any path that changes when it is checked out, such as one with a filter or CRLF conversion.
   - q: Do I have to type git sprout every time?
-    a: No. A shell function can send every `git worktree add` you type to git-sprout. Tools that start git themselves, such as editors and CI jobs, do not see a shell function. A git shim for them is planned and not shipped.
+    a: No. A shell function can send every `git worktree add` you type to git-sprout. Tools that start git themselves, such as editors and CI jobs, do not see a shell function. This fork includes an optional Unix shim for tools that find Git through `PATH`.
   - q: Why did it clone nothing?
     a: A repository that arrives as a copy has stale stat data, so git thinks every file is modified. Run `git update-index --refresh` once in the source repository. Set `SPROUT_STATS=1` to see what a run cloned and why it fell back.
   - q: What happens when I edit a file in the new worktree?
