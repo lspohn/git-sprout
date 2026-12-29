@@ -11,8 +11,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 # Serialize release runs so back-to-back releases queue instead of contending
 # for the runner pool. cancel-in-progress stays false: an in-flight publish must
@@ -23,7 +22,9 @@ concurrency:
 
 jobs:
   release-please:
+    environment: release
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
       # release-please prefixes every output with the package path when it is driven
       # by a manifest, even for a single package. The unprefixed names are always
@@ -33,10 +34,21 @@ jobs:
       tag_name: ${{ steps.release.outputs['crates/git-sprout--tag_name'] }}
       version: ${{ steps.release.outputs['crates/git-sprout--version'] }}
     steps:
+      # Pull requests opened with GITHUB_TOKEN start no workflows. The app token does.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
       - id: release
         if: github.event_name != 'workflow_dispatch' || inputs.tag == ''
-        uses: googleapis/release-please-action@v5
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
+          token: ${{ steps.app-token.outputs.token }}
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
 
@@ -96,11 +108,11 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.tag }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       # Re-running a release must be safe. A version can only be published once, so a
       # dispatch that exists to regenerate a binary or a formula would otherwise fail
@@ -132,10 +144,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
           - target: x86_64-unknown-linux-gnu
@@ -146,15 +154,17 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.tag }}
 
-      - uses: houseabsolute/actions-rust-cross@v1.0.8
+      - uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8 # v1.0.8
         with:
           target: ${{ matrix.target }}
           args: --release --package git-sprout
           strip: true
+          # Release files come from a clean build.
+          use-rust-cache: false
 
       - name: Create archive (unix)
         if: runner.os != 'Windows'
@@ -170,13 +180,124 @@ jobs:
           tar -czvf ../../../git-sprout-${{ matrix.target }}.tar.gz git-sprout.exe git-worktree-fast.exe
 
       - name: Upload to release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ needs.resolve-tag.outputs.tag }}
           files: git-sprout-${{ matrix.target }}.tar.gz
 
+  # build.yml builds the macOS archives on the Mac VMs. This job takes them only from its push run on main
+  # for the tag's commit, and publishes them. Recovery: re-run all jobs of that build run, so `pick`
+  # runs again, then re-run the failed jobs here. The artifact is kept for 90 days, so a manual
+  # republish of an older tag rebuilds the other targets but cannot publish Mac archives.
+  macos-archives:
+    needs: resolve-tag
+    if: needs.resolve-tag.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Wait for the build run of the release commit
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -o pipefail
+          # The tag's commit, not this run's: a later push or a manual start can create the release.
+          SHA=$(gh api "repos/$REPO/commits/$TAG" --jq .sha)
+          echo "Release commit: $SHA"
+          appear_deadline=$((SECONDS + 10 * 60))
+          # A republish finds the build run of a past release at once, or never.
+          if [[ -n "$DISPATCH_TAG" ]]; then
+            appear_deadline=$SECONDS
+          fi
+          deadline=$((SECONDS + 70 * 60))
+          while :; do
+            if ! response=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=push&branch=main&per_page=20"); then
+              echo "::warning::Could not list the build runs. Trying again."
+              sleep 30
+              continue
+            fi
+            runs=$(jq --arg sha "$SHA" --arg repo "$REPO" '[.workflow_runs[] | select(
+              .head_sha == $sha and .event == "push" and .head_branch == "main" and
+              .path == ".github/workflows/build.yml" and
+              .repository.full_name == $repo and .head_repository.full_name == $repo)]' <<<"$response")
+            count=$(jq length <<<"$runs")
+            if (( count > 1 )); then
+              echo "::error::Found $count build runs for $SHA. Expected one."
+              exit 1
+            fi
+            if (( count == 1 )); then
+              id=$(jq -r '.[0].id' <<<"$runs")
+              url=$(jq -r '.[0].html_url' <<<"$runs")
+              status=$(jq -r '.[0].status' <<<"$runs")
+              conclusion=$(jq -r '.[0].conclusion' <<<"$runs")
+              if [[ "$status" == completed ]]; then
+                if [[ "$conclusion" == success ]]; then
+                  echo "Build run: $url"
+                  echo "id=$id" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                echo "::error::Build run $url ended with '$conclusion'. Re-run all its jobs (gh run rerun $id), then re-run the failed jobs here."
+                exit 1
+              fi
+            fi
+            if (( count == 0 && SECONDS >= appear_deadline )); then
+              echo "::error::build.yml has no push run on main for $SHA, so there are no macOS archives to publish for $TAG. A manual run of build.yml is never a release source. A release made before build.yml existed cannot get Mac archives from a republish; the other targets still rebuild."
+              exit 1
+            fi
+            if (( SECONDS > deadline )); then
+              echo "::error::No finished build run for $SHA after 70 minutes. Check the Build workflow, then re-run the failed jobs here."
+              exit 1
+            fi
+            sleep 30
+          done
+
+      - name: Download the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ steps.build.outputs.id }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          if ! gh run download "$RUN_ID" --repo "$REPO" --name macos-archives --dir dist; then
+            echo "::error::Could not download the macOS archives of build run $RUN_ID. The artifact is kept for 90 days, so a republish of $TAG after that cannot publish Mac archives; the other targets still rebuild."
+            exit 1
+          fi
+
+      # A Mac binary can't run here; build.yml ran both. This checks what Linux can see.
+      - name: Check the archives
+        env:
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          cd dist
+          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
+            target=${pair%%:*} arch=${pair##*:}
+            archive="git-sprout-$target.tar.gz"
+            [[ "$(tar -tzf "$archive")" == $'git-sprout\ngit-worktree-fast' ]] || { echo "::error::$archive must hold only git-sprout and git-worktree-fast"; exit 1; }
+            for name in git-sprout git-worktree-fast; do
+              tar -xzf "$archive" -O "$name" > "bin-$target-$name"
+              grep -q "Mach-O 64-bit.*$arch" <<<"$(file "bin-$target-$name")" || { file "bin-$target-$name"; echo "::error::$name in $archive is not $arch"; exit 1; }
+              grep -a -q -F "$VERSION" "bin-$target-$name" || { echo "::error::$name in $archive does not contain version $VERSION"; exit 1; }
+            done
+            sha256sum "$archive"
+          done
+          rm bin-*
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          files: |
+            dist/git-sprout-aarch64-apple-darwin.tar.gz
+            dist/git-sprout-x86_64-apple-darwin.tar.gz
+
   brew-formula:
-    needs: [resolve-tag, build-binaries]
+    needs: [resolve-tag, build-binaries, macos-archives]
     if: needs.resolve-tag.outputs.tag != ''
     runs-on: ubuntu-latest
     steps:
@@ -261,8 +382,10 @@ jobs:
     needs: resolve-tag
     if: needs.resolve-tag.outputs.tag != ''
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           fetch-tags: true

@@ -6,27 +6,59 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   MANIFEST: tests/differential/Cargo.toml
 
 jobs:
+  # Picks the machine for the macOS legs: the project's own macOS VMs when their
+  # host has reported free capacity in the last three minutes, otherwise GitHub's
+  # hosted macOS. Pull requests from forks always get GitHub's machines. A failed
+  # pick leaves the output empty, and the legs fall back to `macos-latest`.
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      mac: ${{ steps.pick.outputs.mac }}
+    steps:
+      - id: pick
+        env:
+          HEARTBEAT: ${{ vars.MAC_BUILDER_HEARTBEAT }}
+          TRUSTED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          mac=macos-latest
+          if [[ "$TRUSTED" == true && "$HEARTBEAT" =~ ^[0-9]{10}$ ]] && (( $(date +%s) - HEARTBEAT < 180 )); then
+            mac=alltuner-mac-vm
+          fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+
   # The suite compares real `git worktree add` against real `git worktree add`, which
   # is what proves it produces no false positives, and against the built binary,
   # which is what proves the tool is a drop-in replacement.
+  # macOS is left out on pull requests: hosted macOS runners are scarce (5 concurrent
+  # per org) and this job takes minutes there. It runs on pushes to main.
   matrix:
     name: ${{ matrix.os }} / ${{ matrix.mode }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["macos-latest", "ubuntu-latest", "windows-latest"]') }}
         mode: [self-test, tool]
-    runs-on: ${{ matrix.os }}
+    needs: pick
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os == 'macos-latest' && (needs.pick.outputs.mac || 'macos-latest') || matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target\ntests/differential -> tests/differential/target"
 
@@ -66,9 +98,9 @@ jobs:
       matrix:
         fs: [btrfs, xfs, ext4]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "tests/differential -> tests/differential/target"
 
@@ -107,9 +139,9 @@ jobs:
     name: windows / ReFS
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "tests/differential -> tests/differential/target"
 
@@ -152,22 +184,25 @@ jobs:
 
   # The most valuable fixture, on both kinds of volume: case-insensitive APFS, where
   # git legitimately loses thirteen paths, and case-sensitive ext4, where it does not.
+  # macOS (case-insensitive APFS) runs only on main, for the same runner-capacity reason.
   kernel:
     name: kernel / ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["macos-latest", "ubuntu-latest"]') }}
+    needs: pick
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os == 'macos-latest' && (needs.pick.outputs.mac || 'macos-latest') || matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "tests/differential -> tests/differential/target"
 
       - name: Cache the kernel clone
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/fixtures/cache
           key: kernel-shallow-v1-${{ matrix.os }}
@@ -191,11 +226,11 @@ jobs:
     name: fmt and clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "tests/differential -> tests/differential/target"
       - run: cargo fmt --manifest-path $MANIFEST --all --check

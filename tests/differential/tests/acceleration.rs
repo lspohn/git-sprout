@@ -6,7 +6,18 @@ use differential::flags;
 use differential::run::Tool;
 
 /// Fixtures whose whole point is that cloning fires.
-const ACCELERATED: &[&str] = &["text-heavy"];
+///
+/// `attrs-untracked` leaves to git the directory an ignored `.gitattributes` marks in the
+/// source alone, and still clones the one a tracked `-text` marks on both sides.
+/// `attrs-assumed` and `attrs-filtered` do the same for a tracked one whose working copy
+/// holds other rules than its blob, changed under `--assume-unchanged` in the first and
+/// kept clean by a filter in the second.
+const ACCELERATED: &[&str] = &[
+    "text-heavy",
+    "attrs-untracked",
+    "attrs-assumed",
+    "attrs-filtered",
+];
 
 /// Fixtures where cloning is expected to fire on nothing at all.
 ///
@@ -20,10 +31,23 @@ const ACCELERATED: &[&str] = &["text-heavy"];
 /// and a converting repository accelerates nothing. That cost was weighed and
 /// accepted rather than overlooked, and the documentation states it.
 ///
+/// The `autocrlf-*` fixtures spell `core.autocrlf=true` the other ways git accepts it
+/// (`yes`, `on`, `1`, `TRUE`, a key with no value), so they must clone nothing either.
+/// So must `attrs-relative-file`, whose relative `core.attributesFile` names a file only
+/// the source holds, leaving the source's attributes no guide to the checkout's.
+///
 /// So this asserts the decision holds. If a future change starts cloning converted
 /// paths, that is a correctness regression and this test is what catches it — do not
 /// "fix" it by moving the fixture back into ACCELERATED.
-const NOT_ACCELERATED: &[&str] = &["autocrlf"];
+const NOT_ACCELERATED: &[&str] = &[
+    "autocrlf",
+    "autocrlf-yes",
+    "autocrlf-on",
+    "autocrlf-one",
+    "autocrlf-upper",
+    "autocrlf-valueless",
+    "attrs-relative-file",
+];
 
 #[test]
 fn the_fast_path_is_taken_where_the_fixture_exists_to_prove_it() {

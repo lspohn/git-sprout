@@ -1,13 +1,14 @@
 // ABOUTME: Runs an accelerated `git worktree add`: git creates and finishes the worktree,
 // ABOUTME: and in between the tool clones whatever the source checkout can supply.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use filetime::FileTime;
+use gix_hash::ObjectId;
 use gix_index::entry::Stat;
 use gix_index::fs::Metadata;
 
@@ -31,9 +32,19 @@ const SYMLINK_MODE: u32 = 0o120000;
 /// The most paths worth naming on one `git diff-files` command line.
 const RACY_PATH_LIMIT: usize = 1000;
 
-/// The configuration that decides how blob bytes become working-tree bytes. Cloning is
+/// The configuration that decides how blob bytes become working-tree bytes, with
+/// `core.ignoreCase` among it because it decides how attribute patterns match. Cloning is
 /// only sound when both worktrees resolve all of it the same way.
-const CONVERSION_KEYS: &[&str] = &["core.autocrlf", "core.eol", "core.symlinks"];
+///
+/// Each key comes with the `git config --type` git reads it as, so that two spellings of
+/// one value compare equal and two values one spelling hides do not: `git config --get`
+/// prints both a key with no value (true) and an empty one (false) as nothing.
+const CONVERSION_KEYS: &[(&str, &str)] = &[
+    ("core.autocrlf", "bool-or-str"),
+    ("core.eol", "bool-or-str"),
+    ("core.symlinks", "bool"),
+    ("core.ignoreCase", "bool"),
+];
 
 /// Creates the worktree, cloning what it can and letting git finish the job.
 pub fn add(command: &AddCommand, stats: &mut Stats) -> ExitCode {
@@ -161,7 +172,7 @@ fn worktrees(git: &Git) -> Vec<source::Worktree> {
         .unwrap_or_default()
 }
 
-/// Resolves our own destination, independent of other concurrent registrations.
+/// Resolves this invocation's destination without inspecting other concurrent creations.
 fn locate(command: &AddCommand) -> Option<PathBuf> {
     let requested = working_directory(&command.globals).join(as_path_os(&command.path));
     if !requested.join(".git").exists() {
@@ -220,7 +231,7 @@ fn populate(git: &Git, destination: &Path, before: &[source::Worktree], stats: &
     let version = scratch_index::default_version(
         std::env::var("GIT_INDEX_VERSION").ok().as_deref(),
         git.config(destination, "index.version").as_deref(),
-        git.config(destination, "feature.manyFiles").as_deref() == Some("true"),
+        has_many_files(git, destination),
     );
     if version != scratch_index::SUPPORTED_VERSION {
         stats.fall_back(format!("the repository writes index version {version}"));
@@ -277,11 +288,13 @@ fn populate(git: &Git, destination: &Path, before: &[source::Worktree], stats: &
         return;
     };
 
-    let (source_attributes, suspect_attributes) =
+    let (source_attributes, mut dirty_attributes) =
         plan::source_attribute_files(&source_index, &source);
-    let dirty_attributes: Vec<Vec<u8>> = changed_paths(git, &source, &suspect_attributes)
-        .into_iter()
-        .collect();
+    dirty_attributes.extend(plan::untracked_attribute_files(
+        &target,
+        &source_attributes,
+        &source,
+    ));
     let mut poisoned = verify::poisoned_prefixes(
         &target.attribute_files(),
         &source_attributes,
@@ -311,7 +324,8 @@ fn populate(git: &Git, destination: &Path, before: &[source::Worktree], stats: &
             .cloned(),
     );
     verified.paths.sort_by(|a, b| a.path.cmp(&b.path));
-    drop_converted_paths(git, destination, &head, &mut verified.paths, stats);
+    drop_converted_paths(git, &source, &mut verified.paths);
+    drop_resized_paths(git, &source, &mut verified.paths);
 
     let plan = plan::assemble(
         &target,
@@ -356,15 +370,105 @@ fn listing(git: &Git, worktree: &Path, commit: &str) -> Option<tree::Listing> {
 
 /// Whether the two worktrees would convert blob bytes differently.
 fn conversion_mismatch(git: &Git, source: &Path, destination: &Path) -> Option<String> {
-    for key in CONVERSION_KEYS {
-        if git.config(source, key) != git.config(destination, key) {
-            return Some(format!("{key} differs between the worktrees"));
+    for (key, kind) in CONVERSION_KEYS {
+        match (
+            git.config_typed(source, kind, key),
+            git.config_typed(destination, kind, key),
+        ) {
+            (Ok(source), Ok(destination)) if source == destination => {}
+            (Ok(_), Ok(_)) => return Some(format!("{key} differs between the worktrees")),
+            _ => return Some(format!("{key} cannot be read")),
         }
+    }
+    if let Some(reason) =
+        attribute_source_mismatch(git, source, destination, &|name| std::env::var_os(name))
+    {
+        return Some(reason);
     }
     let source_attributes = worktree_attributes(git, source);
     let destination_attributes = worktree_attributes(git, destination);
     (source_attributes != destination_attributes)
         .then(|| "the worktrees have different attributes files".to_string())
+}
+
+/// Why the two worktrees might read different attributes from outside their tracked files,
+/// if they might, with the environment git inherits read through `env`.
+///
+/// Git also reads attributes from a tree it is pointed at, `GIT_ATTR_SOURCE` (which
+/// `git --attr-source` sets) or else `attr.tree` (`compute_default_attr_source` in
+/// attr.c), and from one global attributes file (`git_attr_global_file`). A tree-ish such
+/// as `HEAD` resolves in each worktree's own history, and a relative path from each
+/// worktree's own root, so the same name in both worktrees is no proof of the same rules,
+/// and either leaves the checkout to git. An absolute file is one file for both, as long as
+/// both name the same one.
+fn attribute_source_mismatch(
+    git: &Git,
+    source: &Path,
+    destination: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<String> {
+    if env("GIT_ATTR_SOURCE").is_some() {
+        return Some("GIT_ATTR_SOURCE names a tree to read attributes from".to_string());
+    }
+    for worktree in [source, destination] {
+        match git.config_is_set(worktree, "attr.tree") {
+            Ok(false) => {}
+            Ok(true) => return Some("attr.tree names a tree to read attributes from".to_string()),
+            Err(_) => return Some("attr.tree cannot be read".to_string()),
+        }
+    }
+    let (Ok(source_file), Ok(destination_file)) = (
+        global_attributes_file(git, source, env),
+        global_attributes_file(git, destination, env),
+    ) else {
+        return Some("core.attributesFile cannot be read".to_string());
+    };
+    global_attributes_mismatch(&source_file, &destination_file)
+}
+
+/// Why the worktrees, reading these global attributes files, might read different rules,
+/// if they might.
+fn global_attributes_mismatch(
+    source: &Option<OsString>,
+    destination: &Option<OsString>,
+) -> Option<String> {
+    if source != destination {
+        return Some("the worktrees read different global attributes files".to_string());
+    }
+    source
+        .as_ref()
+        .filter(|file| !Path::new(file).is_absolute())
+        .map(|_| "the global attributes file is relative to each worktree".to_string())
+}
+
+/// The global attributes file git reads in `worktree`: `core.attributesFile`, read as the
+/// path git expands (`~` under a relative `HOME` stays relative), or where it is unset
+/// the default [`default_attributes_file`] names. It is kept as git spells it. Comparing
+/// spellings errs only towards a fallback, where one file has two spellings, while a
+/// comparison of parsed paths would miss that `x` and `x/` do not open the same file.
+fn global_attributes_file(
+    git: &Git,
+    worktree: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> io::Result<Option<OsString>> {
+    Ok(
+        match git.config_typed(worktree, "path", "core.attributesFile")? {
+            Some(file) => Some(file.into()),
+            None => default_attributes_file(env),
+        },
+    )
+}
+
+/// The attributes file git reads when `core.attributesFile` is unset:
+/// `$XDG_CONFIG_HOME/git/attributes` or, where that variable is unset or empty,
+/// `$HOME/.config/git/attributes` (`xdg_config_home_for` in path.c).
+fn default_attributes_file(env: &dyn Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    let (mut file, rest) = match env("XDG_CONFIG_HOME").filter(|base| !base.is_empty()) {
+        Some(base) => (base, "/git/attributes"),
+        None => (env("HOME")?, "/.config/git/attributes"),
+    };
+    file.push(rest);
+    Some(file)
 }
 
 /// The contents of a worktree's own `info/attributes`, if it has one.
@@ -387,42 +491,25 @@ fn worktree_attributes(git: &Git, worktree: &Path) -> Option<Vec<u8>> {
 ///
 /// Every remaining path is one where the blob's bytes and the working tree's bytes are the
 /// same thing, which is what makes the index stat cache a sufficient answer. The
-/// attributes come from the immutable target commit: the source's attribute files
-/// can change after the earlier verification. Git versions without `--source`
-/// conservatively leave all paths to the normal checkout.
-fn drop_converted_paths(
-    git: &Git,
-    destination: &Path,
-    head: &str,
-    paths: &mut Vec<Planned>,
-    stats: &mut Stats,
-) {
+/// attributes are read from the source, which is sound because the plan has already
+/// established that both sides carry the same attribute blobs.
+fn drop_converted_paths(git: &Git, source: &Path, paths: &mut Vec<Planned>) {
     if paths.is_empty() {
         return;
     }
-    let endings = LineEndings::from_config(
-        git.config(destination, "core.autocrlf").as_deref(),
-        git.config(destination, "core.eol").as_deref(),
-    );
+    let Ok(endings) = line_endings(git, source) else {
+        paths.clear();
+        return;
+    };
     let mut request = Vec::new();
     for planned in paths.iter() {
         request.extend_from_slice(&planned.path);
         request.push(0);
     }
-    let mut arguments = vec![
-        "check-attr".to_string(),
-        format!("--source={head}"),
-        "-z".to_string(),
-        "--stdin".to_string(),
-    ];
-    arguments.extend(
-        attributes::CONVERTING_ATTRIBUTES
-            .iter()
-            .map(|value| value.to_string()),
-    );
-    let Ok(output) = git.capture_with_input(Some(destination), arguments, &request) else {
+    let mut arguments: Vec<&str> = vec!["check-attr", "-z", "--stdin"];
+    arguments.extend(attributes::CONVERTING_ATTRIBUTES);
+    let Ok(output) = git.capture_with_input(Some(source), arguments, &request) else {
         paths.clear();
-        stats.fall_back("git check-attr --source could not read target-commit attributes");
         return;
     };
     let reported = attributes::parse_check_attr(&output);
@@ -430,6 +517,73 @@ fn drop_converted_paths(
         Some(values) => !attributes::converts(values, endings),
         None => false,
     });
+}
+
+/// The line-ending options as git reads them. `core.autocrlf` is a boolean or `input`,
+/// and git accepts every boolean spelling for it, so git canonicalises it here rather than
+/// this matching one spelling. `core.eol` goes through the same reading, which leaves
+/// `lf`, `crlf` and `native` as written. An option git cannot be asked about is an
+/// error, and the caller then clones nothing it would have to judge.
+fn line_endings(git: &Git, source: &Path) -> io::Result<LineEndings> {
+    let autocrlf = git.config_typed(source, "bool-or-str", "core.autocrlf")?;
+    let eol = git.config_typed(source, "bool-or-str", "core.eol")?;
+    Ok(LineEndings::from_config(
+        autocrlf.as_deref(),
+        eol.as_deref(),
+    ))
+}
+
+/// Removes the paths whose source file is not the size of the blob a checkout would write.
+///
+/// Once the converted paths are gone, a checkout writes every remaining blob's bytes as
+/// they are, so the source file must be exactly that long. A clean stat cache does not
+/// guarantee it: the source may still hold bytes an earlier attributes rule wrote, such
+/// as CRLF endings from an `eol=crlf` that has since been removed. Git leaves an
+/// unchanged blob's file alone when it switches commits, so those bytes survive the
+/// switch, and the index entry refreshed under the old rule still matches them.
+///
+/// Comparing sizes catches every conversion that changes length; one that kept the length
+/// would get through, and finding it would mean hashing every file. A symlink's size on
+/// disk is the length of its target, which is its blob, and the same holds for the
+/// placeholder file a checkout writes when `core.symlinks` is off.
+fn drop_resized_paths(git: &Git, source: &Path, paths: &mut Vec<Planned>) {
+    if paths.is_empty() {
+        return;
+    }
+    let oids: HashSet<ObjectId> = paths.iter().map(|planned| planned.oid).collect();
+    let mut request = Vec::new();
+    for oid in &oids {
+        request.extend_from_slice(oid.to_string().as_bytes());
+        request.push(b'\n');
+    }
+    let Ok(output) = git.capture_with_input(
+        Some(source),
+        [
+            "cat-file",
+            "--batch-check=%(objectname) %(objectsize)",
+            "--buffer",
+        ],
+        &request,
+    ) else {
+        paths.clear();
+        return;
+    };
+    let sizes = parse_object_sizes(&output);
+    paths.retain(|planned| sizes.get(&planned.oid) == Some(&planned.size));
+}
+
+/// Reads `git cat-file --batch-check='%(objectname) %(objectsize)'` output. A line that
+/// is not an object id and a size, such as git's `<oid> missing`, names no size, so the
+/// paths that need it are dropped.
+fn parse_object_sizes(output: &[u8]) -> HashMap<ObjectId, u64> {
+    output
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let text = std::str::from_utf8(line).ok()?;
+            let (oid, size) = text.split_once(' ')?;
+            Some((ObjectId::from_hex(oid.as_bytes()).ok()?, size.parse().ok()?))
+        })
+        .collect()
 }
 
 /// Asks git which of these paths really differ from what the index records.
@@ -525,13 +679,6 @@ fn materialise(
         .iter()
         .filter_map(|planned| {
             let target = destination.join(as_path(&planned.path));
-            // A source writer can race the earlier stat check. A clone is a snapshot
-            // of the bytes at clone time, so verify that snapshot before pairing its
-            // stat data with the planned oid. Omitting an invalid clone from this
-            // index lets the final reset replace it with the real checkout.
-            if cloned_blob_oid(&target, planned.mode, planned.oid.kind()).ok()? != planned.oid {
-                return None;
-            }
             conform_to_checkout(&target, planned, umask).map(|stat| Record {
                 path: planned.path.clone(),
                 mode: planned.mode,
@@ -542,37 +689,6 @@ fn materialise(
         .collect();
 
     (records, demotion)
-}
-
-/// Hashes the clone itself, without clean filters. Converted paths never enter the
-/// clone plan; their checkout bytes must be produced by Git instead.
-fn cloned_blob_oid(path: &Path, mode: u32, kind: gix_hash::Kind) -> io::Result<gix_hash::ObjectId> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    let mut hash = gix_hash::hasher(kind);
-    if mode == SYMLINK_MODE && metadata.file_type().is_symlink() {
-        let target = std::fs::read_link(path)?;
-        let bytes = target.as_os_str().as_encoded_bytes();
-        hash.update(format!("blob {}\0", bytes.len()).as_bytes());
-        hash.update(bytes);
-    } else {
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "clone is not a file",
-            ));
-        }
-        let mut file = std::fs::File::open(path)?;
-        hash.update(format!("blob {}\0", metadata.len()).as_bytes());
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            hash.update(&buffer[..read]);
-        }
-    }
-    hash.try_finalize().map_err(io::Error::other)
 }
 
 /// Materialises one path. A symlink in the source is recreated as a symlink; there are no
@@ -624,15 +740,14 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
 /// Permissions are set first: changing them moves ctime, and the stat data has to describe
 /// the file as it is finally left.
 fn conform_to_checkout(path: &Path, planned: &Planned, umask: u32) -> Option<Stat> {
-    let mut metadata = Metadata::from_path_no_follow(path).ok()?;
-    // With core.symlinks=false a symlink entry is materialised as a regular file.
-    // Its permissions must obey the checkout umask too; never chmod a real link.
-    if metadata.is_file() {
+    if planned.mode != SYMLINK_MODE {
         set_mode(path, checkout_mode(planned.mode, umask));
-        metadata = Metadata::from_path_no_follow(path).ok()?;
     }
     let wanted = FileTime::from_unix_time(i64::from(planned.mtime.secs), planned.mtime.nsecs);
+    let mut metadata = Metadata::from_path_no_follow(path).ok()?;
     if Stat::from_fs(&metadata).ok()?.mtime != planned.mtime {
+        // Its std replacement, `std::fs::set_times_nofollow`, is newer than our rust-version.
+        #[allow(deprecated)]
         filetime::set_symlink_file_times(path, wanted, wanted).ok()?;
         metadata = Metadata::from_path_no_follow(path).ok()?;
     }
@@ -647,7 +762,20 @@ fn splits_the_index(git: &Git, destination: &Path) -> bool {
     if std::env::var("GIT_TEST_SPLIT_INDEX").as_deref() == Ok("1") {
         return true;
     }
-    git.config(destination, "core.splitIndex").as_deref() == Some("true")
+    is_on(git, destination, "core.splitIndex")
+}
+
+/// Whether `feature.manyFiles` is on, which makes a fresh index version 4.
+fn has_many_files(git: &Git, destination: &Path) -> bool {
+    is_on(git, destination, "feature.manyFiles")
+}
+
+/// Whether a boolean option is on, with git reading it so that every spelling it accepts
+/// (`yes`, `on`, `1`, `TRUE`, a key with no value) counts. A value git cannot read counts
+/// as on: both options that use this make the caller leave the worktree to git.
+fn is_on(git: &Git, directory: &Path, key: &str) -> bool {
+    git.config_typed(directory, "bool", key)
+        .map_or(true, |value| value.as_deref() == Some("true"))
 }
 
 /// The permissions a checkout gives a path with this tree mode.
@@ -698,6 +826,7 @@ fn umask() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn permissions_come_from_the_tree_and_the_umask() {
@@ -707,6 +836,310 @@ mod tests {
         assert_eq!(checkout_mode(0o100755, 0o077), 0o700);
         assert_eq!(checkout_mode(0o100644, 0o000), 0o666);
         assert_eq!(directory_mode(0o022), 0o755);
+    }
+
+    /// `feature.manyFiles` and `core.splitIndex` are booleans to git, so every spelling it
+    /// accepts has to count, or the scratch index takes a version or shape git would not
+    /// write. A value git rejects counts as set, which falls back to git.
+    #[test]
+    fn index_options_read_every_boolean_spelling_git_accepts() {
+        let repo =
+            std::env::temp_dir().join(format!("git-sprout-index-options-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        let git = Git::new(Vec::new());
+        git.capture(
+            None,
+            [OsStr::new("init"), OsStr::new("-q"), repo.as_os_str()],
+        )
+        .expect("git init");
+        let read = |key: &str, value: &str| {
+            let _ = git.capture(Some(&repo), ["config", "--unset-all", key]);
+            git.capture(Some(&repo), ["config", key, value])
+                .expect("git config");
+            match key {
+                "feature.manyFiles" => has_many_files(&git, &repo),
+                _ => splits_the_index(&git, &repo),
+            }
+        };
+
+        for key in ["feature.manyFiles", "core.splitIndex"] {
+            for spelling in ["true", "yes", "on", "1", "TRUE", "bogus"] {
+                assert!(read(key, spelling), "{key}={spelling}");
+            }
+            for spelling in ["false", "no", "off", "0", "FALSE", ""] {
+                assert!(!read(key, spelling), "{key}={spelling}");
+            }
+            let _ = git.capture(Some(&repo), ["config", "--unset-all", key]);
+        }
+        assert!(!has_many_files(&git, &repo), "unset feature.manyFiles");
+        assert!(!splits_the_index(&git, &repo), "unset core.splitIndex");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Git reads `core.autocrlf` as a boolean and `core.eol` without regard to case, so
+    /// every spelling it accepts has to reach the plan as what it means, or a path is
+    /// cloned with LF where a checkout writes CRLF. Real git does the reading here, because
+    /// the reading is git's to make.
+    #[test]
+    fn line_endings_read_every_spelling_git_accepts() {
+        let repo =
+            std::env::temp_dir().join(format!("git-sprout-line-endings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        let git = Git::new(Vec::new());
+        git.capture(
+            None,
+            [OsStr::new("init"), OsStr::new("-q"), repo.as_os_str()],
+        )
+        .expect("git init");
+        let read = |autocrlf: Option<&str>, eol: Option<&str>| {
+            for (key, value) in [("core.autocrlf", autocrlf), ("core.eol", eol)] {
+                let _ = git.capture(Some(&repo), ["config", "--unset-all", key]);
+                if let Some(value) = value {
+                    git.capture(Some(&repo), ["config", key, value])
+                        .expect("git config");
+                }
+            }
+            line_endings(&git, &repo).expect("git answers")
+        };
+
+        for spelling in ["true", "yes", "on", "1", "TRUE", "input", "INPUT"] {
+            assert!(
+                read(Some(spelling), None).autocrlf,
+                "core.autocrlf={spelling}"
+            );
+        }
+        for spelling in ["false", "no", "off", "0", "FALSE", ""] {
+            assert!(
+                !read(Some(spelling), None).autocrlf,
+                "core.autocrlf={spelling}"
+            );
+        }
+        for spelling in ["crlf", "CRLF", "bogus"] {
+            assert!(read(None, Some(spelling)).crlf, "core.eol={spelling}");
+        }
+        for spelling in ["lf", "LF", "native", "Native"] {
+            assert!(!read(None, Some(spelling)).crlf, "core.eol={spelling}");
+        }
+
+        // A key with no value at all is `true` to git.
+        let _ = git.capture(Some(&repo), ["config", "--unset-all", "core.autocrlf"]);
+        let config = repo.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).expect("read config");
+        text.push_str("[core]\n\tautocrlf\n");
+        std::fs::write(&config, text).expect("write config");
+        assert!(line_endings(&git, &repo).expect("git answers").autocrlf);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A repository with one commit, its main worktree detached, and a second worktree on
+    /// branch `topic` (not checked out) whose configuration includes the file returned
+    /// last, through `includeIf.onbranch`, which the main worktree never reads.
+    fn topic_worktree(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let scratch =
+            std::env::temp_dir().join(format!("git-sprout-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let (repo, destination) = (scratch.join("repo"), scratch.join("destination"));
+        let git = Git::new(Vec::new());
+        git.capture(
+            None,
+            [OsStr::new("init"), OsStr::new("-q"), repo.as_os_str()],
+        )
+        .expect("git init");
+        std::fs::write(repo.join("a.txt"), "one\n").expect("write file");
+        for args in [
+            &["add", "--", "."][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "base",
+            ],
+            &["checkout", "-q", "--detach"],
+            &["config", "includeIf.onbranch:topic.path", "topic-config"],
+        ] {
+            git.capture(Some(&repo), args).expect("git");
+        }
+        git.capture(
+            Some(&repo),
+            [
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-q"),
+                OsStr::new("--no-checkout"),
+                OsStr::new("-b"),
+                OsStr::new("topic"),
+                destination.as_os_str(),
+            ],
+        )
+        .expect("git worktree add");
+        let include = repo.join(".git").join("topic-config");
+        (scratch, repo, destination, include)
+    }
+
+    /// An include can give the destination settings the source never reads, such as one
+    /// `includeIf.onbranch` adds for the destination's branch alone. Git reads them when it
+    /// checks the destination out, so the source's view of the paths is then no guide to
+    /// what the checkout writes.
+    #[test]
+    fn settings_only_the_destination_reads_are_a_mismatch() {
+        let (scratch, repo, destination, include) = topic_worktree("destination-settings");
+        let git = Git::new(Vec::new());
+
+        assert_eq!(conversion_mismatch(&git, &repo, &destination), None);
+        // `core.ignoreCase` decides whether a rule such as `*.TXT -text` covers `a.txt`.
+        std::fs::write(&include, "[core]\n\tignoreCase = false\n").expect("write include");
+        let _ = git.capture(Some(&repo), ["config", "core.ignoreCase", "true"]);
+        assert_eq!(
+            conversion_mismatch(&git, &repo, &destination),
+            Some("core.ignoreCase differs between the worktrees".to_string()),
+        );
+        std::fs::write(&include, "").expect("clear include");
+
+        // Git reads a boolean however it is spelled: a key with no value is true and an
+        // empty value false, though `git config --get` prints both as nothing. The include
+        // overrides the key only if it comes after it, so the key goes in first.
+        let _ = git.capture(Some(&repo), ["config", "--unset-all", "core.ignoreCase"]);
+        let config = repo.join(".git").join("config");
+        let text = std::fs::read_to_string(&config).expect("read config");
+        let text = text.replacen("[includeIf", "[core]\n\tignoreCase\n[includeIf", 1);
+        std::fs::write(&config, text).expect("write config");
+        std::fs::write(&include, "[core]\n\tignoreCase =\n").expect("write include");
+        assert_eq!(
+            conversion_mismatch(&git, &repo, &destination),
+            Some("core.ignoreCase differs between the worktrees".to_string()),
+        );
+        // A value git cannot read as a boolean is no answer at all.
+        std::fs::write(&include, "[core]\n\tignoreCase = maybe\n").expect("write include");
+        assert_eq!(
+            conversion_mismatch(&git, &repo, &destination),
+            Some("core.ignoreCase cannot be read".to_string()),
+        );
+        std::fs::write(&include, "").expect("clear include");
+        let _ = git.capture(Some(&repo), ["config", "--unset-all", "core.ignoreCase"]);
+
+        // A global attributes file only the destination reads. `~` keeps the path free of
+        // the backslashes a Windows path would need escaped in a configuration file.
+        std::fs::write(&include, "[core]\n\tattributesFile = ~/topic.attributes\n")
+            .expect("write include");
+        assert_eq!(
+            conversion_mismatch(&git, &repo, &destination),
+            Some("the worktrees read different global attributes files".to_string()),
+        );
+        // A tree to read attributes from, which only the destination reads.
+        std::fs::write(&include, "[attr]\n\ttree = HEAD\n").expect("write include");
+        assert_eq!(
+            conversion_mismatch(&git, &repo, &destination),
+            Some("attr.tree names a tree to read attributes from".to_string()),
+        );
+        std::fs::write(&include, "").expect("clear include");
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A tree-ish such as `HEAD` resolves in each worktree's own history, so a tree to read
+    /// attributes from is a mismatch even when both worktrees name the same one, whether
+    /// `attr.tree` names it or `GIT_ATTR_SOURCE`, which `git --attr-source` also sets.
+    #[test]
+    fn a_tree_to_read_attributes_from_is_a_mismatch() {
+        let (scratch, repo, destination, _) = topic_worktree("attribute-tree");
+        let git = Git::new(Vec::new());
+        let with_attr_source = |name: &str| (name == "GIT_ATTR_SOURCE").then(|| "HEAD".into());
+        let without = |_: &str| None;
+
+        assert_eq!(
+            attribute_source_mismatch(&git, &repo, &destination, &without),
+            None
+        );
+        assert_eq!(
+            attribute_source_mismatch(&git, &repo, &destination, &with_attr_source),
+            Some("GIT_ATTR_SOURCE names a tree to read attributes from".to_string()),
+        );
+        git.capture(Some(&repo), ["config", "attr.tree", "HEAD"])
+            .expect("git config");
+        assert_eq!(
+            attribute_source_mismatch(&git, &repo, &destination, &without),
+            Some("attr.tree names a tree to read attributes from".to_string()),
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The same global attributes file in both worktrees still differs when its path is
+    /// relative: each worktree resolves it from its own root.
+    #[test]
+    fn a_relative_global_attributes_file_is_a_mismatch() {
+        let (scratch, repo, destination, _) = topic_worktree("relative-attributes");
+        let git = Git::new(Vec::new());
+        let shared = |value: &str| {
+            git.capture(Some(&repo), ["config", "core.attributesFile", value])
+                .expect("git config");
+            conversion_mismatch(&git, &repo, &destination)
+        };
+        let relative = Some("the global attributes file is relative to each worktree".to_string());
+
+        assert_eq!(shared("local.attributes"), relative);
+        assert_eq!(
+            shared(&scratch.join("shared.attributes").to_string_lossy()),
+            None
+        );
+        // `~` expands to this process's HOME, which is absolute here.
+        assert_eq!(shared("~/shared.attributes"), None);
+
+        // With the key unset, the default file comes from the environment. This is
+        // judged apart from git, whose own configuration may set the key.
+        let absolute = std::env::temp_dir().into_os_string();
+        let unset = |xdg: Option<&OsStr>, home: Option<&OsStr>| {
+            let file = default_attributes_file(&fake_env(xdg, home));
+            global_attributes_mismatch(&file, &file)
+        };
+        let rel = |path: &'static str| Some(OsStr::new(path));
+        assert_eq!(unset(None, None), None);
+        assert_eq!(unset(Some(&absolute), rel("home")), None);
+        assert_eq!(unset(rel(".config"), Some(&absolute)), relative);
+        assert_eq!(unset(None, Some(&absolute)), None);
+        assert_eq!(unset(None, rel("home")), relative);
+        assert_eq!(unset(rel(""), rel("home")), relative);
+        assert_eq!(unset(rel(""), Some(&absolute)), None);
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// An environment that holds only the given `XDG_CONFIG_HOME` and `HOME`.
+    fn fake_env<'a>(
+        xdg: Option<&'a OsStr>,
+        home: Option<&'a OsStr>,
+    ) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| match name {
+            "XDG_CONFIG_HOME" => xdg.map(OsStr::to_os_string),
+            "HOME" => home.map(OsStr::to_os_string),
+            _ => None,
+        }
+    }
+
+    /// Git builds the default path by appending to the variable as written.
+    #[test]
+    fn the_default_attributes_file_follows_xdg_then_home() {
+        let file = |xdg: Option<&str>, home: Option<&str>| {
+            default_attributes_file(&fake_env(xdg.map(OsStr::new), home.map(OsStr::new)))
+        };
+        assert_eq!(file(None, None), None);
+        assert_eq!(file(Some("x"), Some("h")), Some("x/git/attributes".into()));
+        assert_eq!(
+            file(Some(""), Some("h")),
+            Some("h/.config/git/attributes".into())
+        );
+        assert_eq!(
+            file(None, Some("h")),
+            Some("h/.config/git/attributes".into())
+        );
+        assert_eq!(file(Some(""), None), None);
     }
 
     #[test]
@@ -719,5 +1152,22 @@ mod tests {
             .map(OsString::from)
             .collect::<Vec<_>>();
         assert_eq!(working_directory(&globals), PathBuf::from(root).join("sub"));
+    }
+
+    #[test]
+    fn reads_object_sizes_at_either_hash_length() {
+        let sha1 = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let sha256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+        let output = format!("{sha1} 0\n{sha256} 1234\n");
+        let sizes = parse_object_sizes(output.as_bytes());
+        assert_eq!(sizes[&ObjectId::from_hex(sha1.as_bytes()).unwrap()], 0);
+        assert_eq!(sizes[&ObjectId::from_hex(sha256.as_bytes()).unwrap()], 1234);
+    }
+
+    #[test]
+    fn a_missing_object_has_no_size() {
+        let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let sizes = parse_object_sizes(format!("{oid} missing\n").as_bytes());
+        assert!(sizes.is_empty());
     }
 }

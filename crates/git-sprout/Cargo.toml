@@ -1,13 +1,13 @@
 [package]
 name = "git-sprout"
-version = "0.1.1"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.85"
 description = "A drop-in git worktree add that materialises the tree with filesystem copy-on-write clones"
 license = "MIT"
 repository = "https://github.com/alltuner/git-sprout"
-homepage = "https://sprout.alltuner.com"
-documentation = "https://docs.rs/git-sprout"
+homepage = "https://sprout.alltuner.com/"
+documentation = "https://sprout.alltuner.com/docs/"
 readme = "README.md"
 keywords = ["git", "worktree", "copy-on-write", "reflink", "apfs"]
 categories = ["command-line-utilities", "development-tools"]
@@ -22,8 +22,9 @@ path = "src/bin/git-worktree-fast.rs"
 
 [dependencies]
 filetime = "0.2.29"
-gix-hash = { version = "0.26.0", features = ["sha1", "sha256"] }
-gix-index = "0.55.0"
+gix-error = "0.5.3"
+gix-hash = { version = "0.29.0", features = ["sha1", "sha256"] }
+gix-index = "0.59.0"
 reflink-copy = "0.1.30"
 serde_json = { version = "1", default-features = false, features = ["std"] }
 

@@ -1,5 +1,7 @@
 # git-sprout — common dev tasks. `just <target>` or `just` for the menu.
 
+kit := "https://brand.alltuner.com/docs-kit/alltuner-docs-0.6.0.tgz"
+
 default:
     @just --list
 
@@ -43,23 +45,19 @@ fixtures:
 bench *args:
     ./bench/run.sh {{args}}
 
-# Refresh the site's figures from bench/results/bench.json.
-site-numbers:
-    ./bench/render-site-numbers.py
-
-# Check the site fits its byte budget.
-site-check:
-    ./docs/check-budget.sh
-
-# Attach docs/ to the newest release, which is what publishes the site.
-# Cutting a release does this on its own; this is for re-publishing without one.
-deploy:
-    gh workflow run publish-site.yml
-
 # Clean build outputs.
 clean:
     cargo clean
 
-# Check the site budget; docs/ is served as is.
-site:
-    bash docs/check-budget.sh
+# Rewrite the site's figures from bench/results.json.
+site-numbers:
+    python3 bench/render-site-numbers.py
+
+# Build the site into site/ with the All Tuner docs kit (the Workers Builds command).
+site: site-numbers
+    if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --unshallow; fi
+    bunx --package {{kit}} alltuner-docs build docs
+
+# Serve the site with live reload.
+serve:
+    bunx --package {{kit}} alltuner-docs dev docs
